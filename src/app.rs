@@ -4,21 +4,28 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, text::LayoutJob, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
-    Frame, Key, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Vec2,
+    self, emath::TSTransform, text::LayoutJob, Color32, ColorImage, CornerRadius, CursorIcon,
+    FontFamily, FontId, Frame, Key, Pos2, Rect, Sense, Shape, Stroke, TextureHandle,
+    TextureOptions, Vec2,
 };
 
 use crate::dl::{self, fmt_bytes, fmt_bytes_pair, fmt_speed, short_folder, DlHandle, Ev};
+use crate::fx::{Blossoms, Morph};
+use crate::history;
+use crate::settings::{AfterDone, Settings};
+use crate::sound::{self, Sound};
 use crate::text::{self, TextPipeline, TextStyle};
 use crate::theme::{
-    accent_a, accent_b, alpha8, alpha_c, bg, border, dim_c, err_c, gradient_bar, hover_bg,
-    lerp_color, ok_c, pop_in, pop_out, text_c, to_clear_color, track, BOLD_FONT, OUT_DUR, POP_DUR,
+    self, accent_a, accent_b, alpha8, alpha_c, dim_c, ease_out_back, ease_out_cubic, err_c,
+    gradient_bar, hover_bg, lerp_color, ok_c, pop_in, pop_out, skin, text_c, track, BOLD_FONT,
+    MARGIN, OUT_DUR, POP_DUR,
 };
 use crate::win;
 
-/// Window size (the popup is exactly one card).
+/// Card size; the window adds [`MARGIN`] around it for the shadow.
 pub const W: f32 = 420.0;
 pub const H: f32 = 104.0;
+const RADIUS: u8 = 14;
 const PAD: f32 = 14.0;
 const THUMB_W: f32 = 112.0;
 const THUMB_H: f32 = 63.0;
@@ -30,7 +37,7 @@ const RX: f32 = W - PAD;
 const TITLE_Y: f32 = 12.0;
 const META_Y: f32 = 35.0;
 const BAR_Y: f32 = 58.0;
-const BAR_H: f32 = 5.0;
+const BAR_H: f32 = 6.0;
 const FOOT_Y: f32 = 70.0;
 const BTN_H: f32 = 22.0;
 
@@ -41,6 +48,11 @@ const TOOLTIP: TextStyle = TextStyle::new(11.5, false);
 /// Speed/ETA text is rebuilt at most this often so the numbers stay readable.
 const META_THROTTLE: Duration = Duration::from_millis(250);
 const FETCHING_TITLE: &str = "Fetching video info…";
+
+/// The whole window, card plus margin.
+pub fn window_size() -> Vec2 {
+    Vec2::new(W, H) + MARGIN * 2.0
+}
 
 pub enum Phase {
     Fetching,
@@ -61,8 +73,8 @@ struct Card {
 }
 
 impl Card {
-    fn corner() -> CornerRadius {
-        CornerRadius::same(0)
+    fn corner(r: u8) -> CornerRadius {
+        CornerRadius::same(r)
     }
 
     /// A point inside the card, in card coordinates.
@@ -78,6 +90,11 @@ impl Card {
     /// `c` faded with the card.
     fn col(&self, c: Color32) -> Color32 {
         alpha_c(c, self.a8)
+    }
+
+    /// `c` faded with the card and by `alpha` on top.
+    fn col_a(&self, c: Color32, alpha: f32) -> Color32 {
+        alpha_c(c, (f32::from(self.a8) * alpha.clamp(0.0, 1.0)) as u8)
     }
 }
 
@@ -101,11 +118,7 @@ impl Fitted {
         max_w: f32,
     ) -> (String, bool) {
         if self.src != text || (self.max_w - max_w).abs() > 0.5 || self.out.is_empty() {
-            let (out, truncated) = if text::needs(text) {
-                pipe.fit(text, style, max_w)
-            } else {
-                text::fit_egui(p, text, &font_id(style), max_w)
-            };
+            let (out, truncated) = fit(pipe, p, text, style, max_w);
             self.src = text.to_string();
             self.max_w = max_w;
             self.out = out;
@@ -115,11 +128,26 @@ impl Fitted {
     }
 }
 
+fn fit(
+    pipe: &TextPipeline,
+    p: &egui::Painter,
+    text: &str,
+    style: TextStyle,
+    max_w: f32,
+) -> (String, bool) {
+    if text::needs(text) {
+        pipe.fit(text, style, max_w)
+    } else {
+        text::fit_egui(p, text, &font_id(style), max_w)
+    }
+}
+
 pub struct CutieApp {
     rx: Receiver<Ev>,
     handle: DlHandle,
     dir: PathBuf,
     opts: dl::Options,
+    settings: Settings,
     /// Links that are still waiting to be downloaded.
     queue: VecDeque<String>,
     /// The link that is downloading right now.
@@ -147,6 +175,9 @@ pub struct CutieApp {
     /// Size of the finished file, read once when it lands.
     done_size: Option<u64>,
     born: Instant,
+    /// When the current phase started (seconds since `born`), for the
+    /// check badge, the shake and the bar flash.
+    phase_at: f32,
     close_at: Option<Instant>,
     closing_at: Option<Instant>,
     instant_close: bool,
@@ -155,7 +186,11 @@ pub struct CutieApp {
     drag: Option<win::DragState>,
     win_pos: Pos2,
     thumb: Option<TextureHandle>,
+    /// When the thumbnail arrived, for its fade-in.
+    thumb_at: f32,
     pipe: TextPipeline,
+    title_morph: Morph,
+    meta_morph: Morph,
     fit_title: Fitted,
     fit_meta: Fitted,
     fit_foot: Fitted,
@@ -166,6 +201,8 @@ pub struct CutieApp {
     stalled: bool,
     /// When "Copy error" last put the report on the clipboard.
     copied_at: Option<Instant>,
+    fx: Blossoms,
+    last_time: f32,
     first_frame_logged: bool,
 }
 
@@ -176,17 +213,20 @@ impl CutieApp {
         handle: DlHandle,
         dir: PathBuf,
         opts: dl::Options,
+        settings: Settings,
         current: String,
         queue: Vec<String>,
         start_pos: Pos2,
         pipe: TextPipeline,
     ) -> Self {
         let item_total = 1 + queue.len();
+        sound::play(Sound::Start, settings.sounds, settings.volume);
         Self {
             rx,
             handle,
             dir,
             opts,
+            settings,
             queue: queue.into(),
             current,
             item_no: 1,
@@ -207,6 +247,7 @@ impl CutieApp {
             done_path: String::new(),
             done_size: None,
             born: Instant::now(),
+            phase_at: 0.0,
             close_at: None,
             closing_at: None,
             instant_close: false,
@@ -214,7 +255,10 @@ impl CutieApp {
             drag: None,
             win_pos: start_pos,
             thumb: None,
+            thumb_at: 0.0,
             pipe,
+            title_morph: Morph::default(),
+            meta_morph: Morph::default(),
             fit_title: Fitted::default(),
             fit_meta: Fitted::default(),
             fit_foot: Fitted::default(),
@@ -223,8 +267,19 @@ impl CutieApp {
             last_progress: Instant::now(),
             stalled: false,
             copied_at: None,
+            fx: Blossoms::default(),
+            last_time: 0.0,
             first_frame_logged: false,
         }
+    }
+
+    fn now(&self) -> f32 {
+        self.born.elapsed().as_secs_f32()
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.phase_at = self.now();
     }
 
     // ---------------- state ----------------
@@ -253,7 +308,7 @@ impl CutieApp {
                         // a playlist's next video starts after the last one
                         // was processed
                         if matches!(self.phase, Phase::Fetching | Phase::Processing) {
-                            self.phase = Phase::Downloading;
+                            self.set_phase(Phase::Downloading);
                             self.progress = 0.0;
                             self.shown = 0.0;
                         }
@@ -269,6 +324,7 @@ impl CutieApp {
                     }
                     let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                     self.thumb = Some(ctx.load_texture("thumb", img, TextureOptions::LINEAR));
+                    self.thumb_at = self.now();
                 }
                 Ev::Progress {
                     downloaded,
@@ -285,16 +341,13 @@ impl CutieApp {
                     if total > 0 {
                         self.progress = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
                     }
-                    if matches!(
-                        self.phase,
-                        Phase::Fetching | Phase::Downloading | Phase::Processing
-                    ) {
-                        self.phase = Phase::Downloading;
+                    if matches!(self.phase, Phase::Fetching | Phase::Processing) {
+                        self.set_phase(Phase::Downloading);
                     }
                 }
                 Ev::Processing => {
                     if matches!(self.phase, Phase::Fetching | Phase::Downloading) {
-                        self.phase = Phase::Processing;
+                        self.set_phase(Phase::Processing);
                         self.progress = 1.0;
                     }
                 }
@@ -302,6 +355,14 @@ impl CutieApp {
                     if !path.is_empty() {
                         self.done_size = std::fs::metadata(&path).ok().map(|m| m.len());
                         self.done_path = path;
+                        if self.settings.history {
+                            history::add(&history::Entry::now(
+                                &self.title,
+                                &self.done_path,
+                                &self.current,
+                                self.done_size.unwrap_or(0),
+                            ));
+                        }
                     }
                     if matches!(self.phase, Phase::Error(_)) {
                         return;
@@ -312,10 +373,7 @@ impl CutieApp {
                     if self.title == FETCHING_TITLE {
                         self.title = "Saved".into();
                     }
-                    self.phase = Phase::Done;
-                    self.progress = 1.0;
-                    let linger = if self.failed > 0 { 8 } else { 5 };
-                    self.close_at = Some(Instant::now() + Duration::from_secs(linger));
+                    self.finish();
                 }
                 Ev::Failed { msg } => {
                     if matches!(self.phase, Phase::Done) {
@@ -331,10 +389,42 @@ impl CutieApp {
                     } else {
                         "Download failed".into()
                     };
-                    self.phase = Phase::Error(msg);
+                    self.set_phase(Phase::Error(msg));
+                    sound::play(Sound::Error, self.settings.sounds, self.settings.volume);
                     // errors stay up until the user deals with them
                     self.close_at = None;
                 }
+            }
+        }
+    }
+
+    /// The last download of the queue landed.
+    fn finish(&mut self) {
+        self.set_phase(Phase::Done);
+        self.progress = 1.0;
+        sound::play(Sound::Done, self.settings.sounds, self.settings.volume);
+        if self.settings.blossoms {
+            let s = skin();
+            let dot = self.dot_pos();
+            let bar_end = self.card_rect().min + Vec2::new(RX - 20.0, BAR_Y);
+            let now = self.now();
+            self.fx.burst(dot, 16, now, s.particle, &s.confetti);
+            self.fx.burst(bar_end, 12, now + 0.05, s.particle, &s.confetti);
+        }
+        self.close_at = match self.settings.close_after {
+            0 => None,
+            secs => {
+                let linger = if self.failed > 0 { secs + 3 } else { secs };
+                Some(Instant::now() + Duration::from_secs(u64::from(linger)))
+            }
+        };
+        if Path::new(&self.done_path).is_file() {
+            match self.settings.after_done {
+                AfterDone::Nothing => {}
+                AfterDone::ShowInFolder => {
+                    explorer(format!("/select,\"{}\"", self.done_path));
+                }
+                AfterDone::Play => explorer(format!("\"{}\"", self.done_path)),
             }
         }
     }
@@ -355,6 +445,8 @@ impl CutieApp {
         }
         if cancel {
             self.handle.cancel();
+        }
+        if cancel && !self.settings.animations {
             self.instant_close = true;
         } else {
             self.closing_at = Some(Instant::now());
@@ -363,11 +455,13 @@ impl CutieApp {
 
     /// Start a download for `url` and reset the per-item state.
     fn launch(&mut self, url: String) {
+        // the old handle still holds the lock for its link (same link on Retry)
+        self.handle.release();
         let (tx, rx) = std::sync::mpsc::channel();
         self.handle = dl::spawn(url.clone(), self.dir.clone(), self.opts, tx);
         self.rx = rx;
         self.current = url;
-        self.phase = Phase::Fetching;
+        self.set_phase(Phase::Fetching);
         self.title = FETCHING_TITLE.into();
         self.channel.clear();
         self.duration.clear();
@@ -507,6 +601,9 @@ impl CutieApp {
         if parts.is_empty() {
             parts.push(host_of(&self.current).to_string());
         }
+        if self.opts.audio_only {
+            parts.push(self.opts.audio_format.ext().to_ascii_uppercase());
+        }
         if let Some(tag) = self.item_tag() {
             parts.push(tag);
         }
@@ -519,7 +616,8 @@ impl CutieApp {
     /// Bytes, speed and time left. Rebuilt at most every [`META_THROTTLE`].
     fn stats_line(&mut self) -> String {
         let now = Instant::now();
-        if self.stats_cache.is_empty() || now.duration_since(self.stats_built_at) >= META_THROTTLE {
+        if self.stats_cache.is_empty() || now.duration_since(self.stats_built_at) >= META_THROTTLE
+        {
             self.stats_built_at = now;
             let mut parts: Vec<String> = Vec::new();
             if self.total > 0 {
@@ -556,11 +654,21 @@ impl CutieApp {
             Phase::Fetching | Phase::Downloading | Phase::Processing
         )
     }
+
+    /// The card's rect in window coordinates (before the pop transform).
+    fn card_rect(&self) -> Rect {
+        Rect::from_min_size(MARGIN.to_pos2(), Vec2::new(W, H))
+    }
+
+    fn dot_pos(&self) -> Pos2 {
+        self.card_rect().min + Vec2::new(TX + 3.5, TITLE_Y + 9.5)
+    }
 }
 
 impl eframe::App for CutieApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        to_clear_color(bg())
+        // transparent: the rounded card and its shadow float on the desktop
+        [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -578,8 +686,10 @@ impl eframe::App for CutieApp {
             return;
         }
 
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        let time = self.born.elapsed().as_secs_f32();
+        let time = self.now();
+        let dt = (time - self.last_time).clamp(0.0, 0.05);
+        self.last_time = time;
+        let anim = self.settings.animations;
 
         // A stalled stream should not keep advertising its last speed/ETA.
         if matches!(self.phase, Phase::Downloading)
@@ -590,7 +700,11 @@ impl eframe::App for CutieApp {
             self.stats_cache.clear();
         }
 
-        let mut alpha = pop_in(time / POP_DUR);
+        let (mut alpha, mut scale, mut lift) = if anim {
+            pop_in(time / POP_DUR)
+        } else {
+            (1.0, 1.0, 0.0)
+        };
         let mut closing = false;
         if let Some(ca) = self.closing_at {
             let q = ca.elapsed().as_secs_f32() / OUT_DUR;
@@ -598,11 +712,30 @@ impl eframe::App for CutieApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            alpha *= pop_out(q);
+            let (a, s, l) = pop_out(q);
+            alpha *= a;
+            scale *= s;
+            lift += l;
             closing = true;
         }
+        // a short "no" shake when something fails
+        let mut shake = 0.0;
+        if anim && matches!(self.phase, Phase::Error(_)) {
+            let t = time - self.phase_at;
+            if t < 0.7 {
+                shake = (t * 42.0).sin() * 7.0 * (-t * 6.5).exp();
+            }
+        }
+        let center = ctx.screen_rect().center();
+        ctx.set_transform_layer(
+            egui::LayerId::background(),
+            TSTransform::new(
+                center.to_vec2() * (1.0 - scale) + Vec2::new(shake, lift),
+                scale,
+            ),
+        );
 
-        self.shown += (self.progress - self.shown) * (1.0 - (-14.0 * dt).exp());
+        self.shown += (self.progress - self.shown) * (1.0 - (-12.0 * dt).exp());
 
         if self.closing_at.is_none() {
             let (esc, enter) =
@@ -615,7 +748,7 @@ impl eframe::App for CutieApp {
                 self.retry();
             } else if self.close_at.is_some_and(|t| Instant::now() >= t) {
                 // Keep the toast around while the user is pointing at it
-                // (reaching for Open / Show in folder).
+                // (reaching for Play / Show in folder).
                 let hovering = ctx
                     .input(|i| i.pointer.hover_pos())
                     .is_some_and(|p| ctx.screen_rect().contains(p));
@@ -627,6 +760,12 @@ impl eframe::App for CutieApp {
             }
         }
 
+        if self.settings.ambient && anim && self.is_active() {
+            let s = skin();
+            self.fx.drift(self.card_rect(), time, s.particle, &s.confetti);
+        }
+        self.fx.step(time, dt);
+
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| self.draw(ui, ctx, alpha, closing, time));
@@ -634,8 +773,15 @@ impl eframe::App for CutieApp {
         // One atlas upload per frame, not one per text run.
         self.pipe.flush();
 
-        // repaint governor: 16ms for fades, 33ms while working, 100ms idle
-        let ms = if closing || time < POP_DUR {
+        // repaint governor: 16ms while anything moves, 33ms while working,
+        // 100ms idle
+        let moving = closing
+            || time < POP_DUR
+            || self.fx.is_active()
+            || self.title_morph.animating(time)
+            || self.meta_morph.animating(time)
+            || time - self.phase_at < 1.0;
+        let ms = if moving {
             16
         } else if self.is_active() {
             33
@@ -661,15 +807,8 @@ impl eframe::App for CutieApp {
 // ---------------- drawing ----------------
 
 impl CutieApp {
-    fn draw(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        alpha: f32,
-        closing: bool,
-        time: f32,
-    ) {
-        let rect = Rect::from_min_size(ui.max_rect().min, Vec2::new(W, H));
+    fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, alpha: f32, closing: bool, time: f32) {
+        let rect = self.card_rect();
         // The whole card is the drag handle; the buttons and the thumbnail
         // are registered later, so they sit on top and keep their clicks.
         let bg_resp = ui.interact(rect, ui.id().with("drag"), Sense::drag());
@@ -696,15 +835,9 @@ impl CutieApp {
         };
 
         let p = ui.painter().clone();
-        let zero = Card::corner();
-        p.rect_filled(rect, zero, c.col(bg()));
-        p.rect_stroke(
-            rect,
-            zero,
-            Stroke::new(1.0_f32, c.col(border())),
-            egui::StrokeKind::Inside,
-        );
-        gradient_bar(&p, c.area(0.0, 0.0, W, 3.0), zero, c.a8);
+        theme::card(&p, skin(), rect, RADIUS, c.a8);
+        let inner = p.with_clip_rect(rect.shrink(1.0));
+        self.fx.paint(&inner, time, c.a8, false);
 
         self.draw_thumb(ctx, ui, &p, c);
         self.draw_close(ctx, ui, &p, c);
@@ -717,6 +850,7 @@ impl CutieApp {
             self.draw_bar(&p, c);
         }
         self.draw_footer(ui, ctx, &p, c);
+        self.fx.paint(&inner, time, c.a8, true);
         // last, so it covers the rows below the title
         self.draw_title_tooltip(ui, &p, c);
     }
@@ -738,55 +872,48 @@ impl CutieApp {
     fn draw_thumb(&mut self, ctx: &egui::Context, ui: &egui::Ui, p: &egui::Painter, c: Card) {
         let top = (H - THUMB_H) / 2.0;
         let thumb_rect = c.area(PAD, top, PAD + THUMB_W, top + THUMB_H);
-        if let Some(tex) = &self.thumb {
-            p.image(
-                tex.id(),
-                thumb_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                c.col(Color32::WHITE),
-            );
+        let r = Card::corner(9);
+        // placeholder: a soft tile with a play mark, shimmering while fetching
+        p.rect_filled(thumb_rect, r, c.col(track()));
+        let m = thumb_rect.center();
+        let pulse = if self.is_active() {
+            0.55 + 0.25 * (c.time * 2.4).sin()
         } else {
-            p.rect_filled(
-                thumb_rect,
-                Card::corner(),
-                c.col(Color32::from_rgb(38, 38, 46)),
-            );
-            // a small drawn "play" mark instead of an empty box
-            let m = thumb_rect.center();
-            p.add(Shape::convex_polygon(
-                vec![
-                    Pos2::new(m.x - 6.0, m.y - 8.0),
-                    Pos2::new(m.x + 8.0, m.y),
-                    Pos2::new(m.x - 6.0, m.y + 8.0),
-                ],
-                c.col(Color32::from_rgb(66, 66, 80)),
-                Stroke::NONE,
-            ));
+            0.6
+        };
+        p.add(Shape::convex_polygon(
+            vec![
+                Pos2::new(m.x - 6.0, m.y - 8.0),
+                Pos2::new(m.x + 8.0, m.y),
+                Pos2::new(m.x - 6.0, m.y + 8.0),
+            ],
+            c.col_a(dim_c(), pulse),
+            Stroke::NONE,
+        ));
+        if let Some(tex) = &self.thumb {
+            let k = if self.settings.animations {
+                ease_out_cubic((c.time - self.thumb_at) / 0.35)
+            } else {
+                1.0
+            };
+            egui::Image::new((tex.id(), thumb_rect.size()))
+                .corner_radius(r)
+                .tint(c.col_a(Color32::WHITE, k))
+                .paint_at(ui, thumb_rect);
         }
-        p.rect_stroke(
-            thumb_rect,
-            Card::corner(),
-            Stroke::new(1.0_f32, c.col(Color32::from_rgb(50, 50, 60))),
-            egui::StrokeKind::Inside,
-        );
 
         // clicking the thumbnail opens the source page in the browser
         if !c.closing && self.thumb.is_some() {
             let resp = ui.interact(thumb_rect, ui.id().with("thumb"), Sense::click());
             if resp.hovered() && !self.dragging {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
-                p.rect_filled(
-                    thumb_rect,
-                    Card::corner(),
-                    c.col(Color32::from_black_alpha(90)),
-                );
+                p.rect_filled(thumb_rect, r, c.col(Color32::from_black_alpha(90)));
                 // a little drawn arrow (the "↗" glyph is not always there)
-                let col = c.col(text_c());
-                let mid = thumb_rect.center();
+                let col = c.col(Color32::WHITE);
                 let a = 8.0f32;
-                let stroke = Stroke::new(1.5_f32, col);
-                let tip = Pos2::new(mid.x + a, mid.y - a);
-                p.line_segment([Pos2::new(mid.x - a, mid.y + a), tip], stroke);
+                let stroke = Stroke::new(1.6_f32, col);
+                let tip = Pos2::new(m.x + a, m.y - a);
+                p.line_segment([Pos2::new(m.x - a, m.y + a), tip], stroke);
                 p.line_segment([Pos2::new(tip.x - 6.0, tip.y), tip], stroke);
                 p.line_segment([Pos2::new(tip.x, tip.y + 6.0), tip], stroke);
             }
@@ -797,77 +924,107 @@ impl CutieApp {
     }
 
     fn draw_close(&mut self, ctx: &egui::Context, ui: &egui::Ui, p: &egui::Painter, c: Card) {
-        let close_r = Rect::from_min_size(c.at(W - 32.0, 7.0), Vec2::splat(24.0));
+        let close_r = Rect::from_min_size(c.at(W - 34.0, 8.0), Vec2::splat(24.0));
         let resp = ui.interact(close_r, ui.id().with("close"), Sense::click());
         let hover = !c.closing && resp.hovered();
+        let k = ui.ctx().animate_bool(resp.id, hover);
+        if k > 0.0 {
+            p.circle_filled(close_r.center(), 12.0 * (0.7 + 0.3 * k), c.col_a(hover_bg(), k));
+        }
         if hover {
-            p.rect_filled(close_r, Card::corner(), c.col(hover_bg()));
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
         // A drawn cross — the "✕" glyph is missing from the Windows fonts and
-        // would show up as a little empty box.
-        let col = c.col(if hover { text_c() } else { dim_c() });
+        // would show up as a little empty box. It turns a quarter on hover.
+        let col = c.col(lerp_color(dim_c(), text_c(), k));
         let mid = close_r.center();
-        let r = 4.0f32;
-        let stroke = Stroke::new(1.4_f32, col);
-        p.line_segment(
-            [
-                Pos2::new(mid.x - r, mid.y - r),
-                Pos2::new(mid.x + r, mid.y + r),
-            ],
-            stroke,
-        );
-        p.line_segment(
-            [
-                Pos2::new(mid.x - r, mid.y + r),
-                Pos2::new(mid.x + r, mid.y - r),
-            ],
-            stroke,
-        );
+        let r = 4.2f32;
+        let (s, co) = (k * std::f32::consts::FRAC_PI_4).sin_cos();
+        let rot = |x: f32, y: f32| mid + Vec2::new(x * co - y * s, x * s + y * co);
+        let stroke = Stroke::new(1.5_f32, col);
+        p.line_segment([rot(-r, -r), rot(r, r)], stroke);
+        p.line_segment([rot(-r, r), rot(r, -r)], stroke);
         if resp.clicked() && !c.closing {
             self.start_closing(true);
         }
     }
 
     fn draw_title(&mut self, p: &egui::Painter, c: Card) {
-        // status dot
-        let dot = match &self.phase {
+        let since = c.time - self.phase_at;
+        let dot_c = self.dot_pos();
+        let done_k = match self.phase {
+            Phase::Done if self.settings.animations => ease_out_back((since / 0.45).min(1.0)),
+            Phase::Done => 1.0,
+            _ => 0.0,
+        };
+        match &self.phase {
+            Phase::Done => {
+                // the dot grows into a badge and a check draws itself
+                let r = 3.5 + 4.5 * done_k;
+                p.circle_filled(dot_c, r, c.col(ok_c()));
+                let draw = ((since - 0.12) / 0.3).clamp(0.0, 1.0);
+                let a = dot_c + Vec2::new(-3.2, 0.2);
+                let b = dot_c + Vec2::new(-1.0, 2.6);
+                let e = dot_c + Vec2::new(3.4, -2.4);
+                let ink = c.col(skin().bg);
+                let stroke = Stroke::new(1.7, ink);
+                let first = (draw / 0.4).min(1.0);
+                p.line_segment([a, a + (b - a) * first], stroke);
+                if draw > 0.4 {
+                    let second = (draw - 0.4) / 0.6;
+                    p.line_segment([b, b + (e - b) * second], stroke);
+                }
+            }
+            Phase::Error(_) => {
+                p.circle_filled(dot_c, 3.5, c.col(err_c()));
+            }
             Phase::Fetching => {
-                let t = ((c.time * 3.0).sin() * 0.5 + 0.5) * 255.0;
-                alpha_c(accent_a(), t as u8)
+                // a breathing dot with a little moon circling it
+                let t = (c.time * 3.0).sin() * 0.5 + 0.5;
+                p.circle_filled(dot_c, 3.0 + 0.6 * t, c.col_a(accent_a(), 0.6 + 0.4 * t));
+                let moon = dot_c + Vec2::angled(c.time * 5.0) * 6.0;
+                p.circle_filled(moon, 1.3, c.col_a(accent_b(), 0.85));
             }
             Phase::Downloading | Phase::Processing => {
-                let t = 215.0 + (c.time * 4.0).sin() * 40.0;
-                alpha_c(accent_b(), t.clamp(0.0, 255.0) as u8)
+                // a breathing dot with a soft halo
+                let t = (c.time * 3.2).sin() * 0.5 + 0.5;
+                p.circle_filled(dot_c, 6.0 + 1.5 * t, c.col_a(accent_b(), 0.18 * t));
+                p.circle_filled(dot_c, 3.5, c.col(accent_b()));
             }
-            Phase::Done => ok_c(),
-            Phase::Error(_) => err_c(),
-        };
-        let dot_a = (u16::from(dot.a()) * u16::from(c.a8) / 255) as u8;
-        p.circle_filled(c.at(TX + 3.5, TITLE_Y + 9.5), 3.5, alpha_c(dot, dot_a));
+        }
 
-        let x = TX + 12.0;
-        let max_w = (W - 40.0) - x;
-        let color = c.col(if matches!(self.phase, Phase::Error(_)) {
+        let x = TX + 12.0 + 6.0 * done_k.min(1.0);
+        let max_w = (W - 42.0) - x;
+        let color = if matches!(self.phase, Phase::Error(_)) {
             err_c()
         } else {
             text_c()
-        });
-        let (shown, _) = self.fit_title.get(&self.pipe, p, &self.title, TITLE, max_w);
-        let clipped = p.with_clip_rect(c.area(x - 2.0, 2.0, W - 38.0, META_Y - 1.0));
+        };
+        let title = self.title.clone();
+        self.title_morph.set(&title, c.time);
+        let clip = p.with_clip_rect(c.area(x - 2.0, 2.0, W - 38.0, META_Y - 1.0));
+        let (old, new) = self.title_morph.frames(c.time, self.settings.animations);
+        let new = (new.text.to_string(), new.alpha, new.dy);
+        if let Some(o) = old {
+            let (shown, _) = fit(&self.pipe, p, o.text, TITLE, max_w);
+            let col = c.col_a(color, o.alpha);
+            self.draw_txt(&clip, &shown, c.at(x, TITLE_Y + o.dy), egui::Align2::LEFT_TOP, TITLE, col);
+        }
+        let (shown, _) = self.fit_title.get(&self.pipe, p, &new.0, TITLE, max_w);
+        let col = c.col_a(color, new.1);
         self.draw_txt(
-            &clipped,
+            &clip,
             &shown,
-            c.at(x, TITLE_Y),
+            c.at(x, TITLE_Y + new.2),
             egui::Align2::LEFT_TOP,
             TITLE,
-            color,
+            col,
         );
     }
 
     /// The full title, while the pointer rests on a truncated one.
     fn draw_title_tooltip(&mut self, ui: &egui::Ui, p: &egui::Painter, c: Card) {
-        let title_area = c.area(TX, TITLE_Y - 4.0, W - 40.0, TITLE_Y + 20.0);
+        let title_area = c.area(TX, TITLE_Y - 4.0, W - 42.0, TITLE_Y + 20.0);
         if !self.fit_title.truncated
             || c.closing
             || self.dragging
@@ -879,14 +1036,14 @@ impl CutieApp {
         let max_w = RX - TX;
         let tw = (self.measure(&full, TOOLTIP, p) + 16.0).clamp(80.0, max_w);
         let tip = Rect::from_min_size(c.at(TX, META_Y - 3.0), Vec2::new(tw, 22.0));
-        p.rect_filled(tip, Card::corner(), c.col(hover_bg()));
-        p.rect_stroke(
+        p.rect(
             tip,
-            Card::corner(),
-            Stroke::new(1.0_f32, c.col(border())),
+            Card::corner(6),
+            c.col(hover_bg()),
+            Stroke::new(1.0_f32, c.col(skin().border)),
             egui::StrokeKind::Inside,
         );
-        let (shown, _) = self.fit_once(p, &full, tw - 16.0);
+        let (shown, _) = fit(&self.pipe, p, &full, TOOLTIP, tw - 16.0);
         let clipped = p.with_clip_rect(tip.shrink2(Vec2::new(6.0, 2.0)));
         self.draw_txt(
             &clipped,
@@ -898,30 +1055,29 @@ impl CutieApp {
         );
     }
 
-    /// One-off fit that does not disturb the per-slot caches.
-    fn fit_once(&self, p: &egui::Painter, text: &str, max_w: f32) -> (String, bool) {
-        if text::needs(text) {
-            self.pipe.fit(text, TOOLTIP, max_w)
-        } else {
-            text::fit_egui(p, text, &font_id(TOOLTIP), max_w)
-        }
-    }
-
     fn draw_meta(&mut self, p: &egui::Painter, c: Card) {
         let meta = self.meta_line();
+        self.meta_morph.set(&meta, c.time);
         let color = match &self.phase {
             Phase::Done => ok_c(),
             _ => dim_c(),
         };
-        let (shown, _) = self.fit_meta.get(&self.pipe, p, &meta, META, RX - TX);
-        let clipped = p.with_clip_rect(c.area(TX - 1.0, META_Y - 2.0, RX + 1.0, BAR_Y - 2.0));
+        let clip = p.with_clip_rect(c.area(TX - 1.0, META_Y - 2.0, RX + 1.0, BAR_Y - 2.0));
+        let (old, new) = self.meta_morph.frames(c.time, self.settings.animations);
+        let new = (new.text.to_string(), new.alpha, new.dy);
+        if let Some(o) = old {
+            let (shown, _) = fit(&self.pipe, p, o.text, META, RX - TX);
+            let col = c.col_a(dim_c(), o.alpha);
+            self.draw_txt(&clip, &shown, c.at(TX, META_Y + o.dy), egui::Align2::LEFT_TOP, META, col);
+        }
+        let (shown, _) = self.fit_meta.get(&self.pipe, p, &new.0, META, RX - TX);
         self.draw_txt(
-            &clipped,
+            &clip,
             &shown,
-            c.at(TX, META_Y),
+            c.at(TX, META_Y + new.2),
             egui::Align2::LEFT_TOP,
             META,
-            c.col(color),
+            c.col_a(color, new.1),
         );
     }
 
@@ -952,29 +1108,42 @@ impl CutieApp {
 
     fn draw_bar(&mut self, p: &egui::Painter, c: Card) {
         let bar = c.area(TX, BAR_Y, RX, BAR_Y + BAR_H);
-        p.rect_filled(bar, Card::corner(), c.col(track()));
+        let r = Card::corner(3);
+        p.rect_filled(bar, r, c.col(track()));
 
-        match &self.phase {
-            Phase::Done => {
-                p.rect_filled(bar, Card::corner(), c.col(ok_c()));
-                return;
+        if matches!(self.phase, Phase::Done) {
+            let since = c.time - self.phase_at;
+            p.rect_filled(bar, r, c.col(ok_c()));
+            // one bright sweep across the finished bar
+            if self.settings.animations && since < 0.8 {
+                let k = ease_out_cubic(since / 0.8);
+                let w = 46.0;
+                let x = bar.left() - w + (bar.width() + w) * k;
+                let sweep = Rect::from_min_max(
+                    Pos2::new(x.max(bar.left()), bar.top()),
+                    Pos2::new((x + w).min(bar.right()), bar.bottom()),
+                );
+                if sweep.width() > 0.0 {
+                    p.rect_filled(sweep, r, c.col_a(Color32::WHITE, 0.55 * (1.0 - k)));
+                }
             }
-            Phase::Error(_) => return,
-            _ => {}
+            return;
         }
 
         let indeterminate = matches!(self.phase, Phase::Fetching)
             || (matches!(self.phase, Phase::Downloading) && self.total == 0);
         if indeterminate {
-            let w = bar.width() * 0.3;
-            let pos = ((c.time * 0.9) % 1.0) * (bar.width() + w) - w;
+            let w = bar.width() * 0.32;
+            let ph = (c.time * 0.85) % 1.0;
+            // ease the slider so it glides instead of marching
+            let pos = (ph * ph * (3.0 - 2.0 * ph)) * (bar.width() + w) - w;
             let x0 = (bar.left() + pos).max(bar.left());
             let x1 = (bar.left() + pos + w).min(bar.right());
             if x1 > x0 {
                 gradient_bar(
                     p,
                     Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1, bar.bottom())),
-                    Card::corner(),
+                    r,
                     c.a8,
                 );
             }
@@ -989,20 +1158,16 @@ impl CutieApp {
         if frac <= 0.001 {
             return;
         }
-        let fw = bar.width() * frac.min(1.0);
-        gradient_bar(
-            p,
-            Rect::from_min_max(bar.min, Pos2::new(bar.left() + fw, bar.bottom())),
-            Card::corner(),
-            c.a8,
-        );
+        let fw = (bar.width() * frac.min(1.0)).max(BAR_H);
+        let fill = Rect::from_min_max(bar.min, Pos2::new(bar.left() + fw, bar.bottom()));
+        gradient_bar(p, fill, r, c.a8);
         // travelling sheen — faster while merging, so it reads as "busy"
         let speed = if matches!(self.phase, Phase::Processing) {
             1.2
         } else {
-            0.7
+            0.6
         };
-        let sh_w = 28.0f32.min(fw * 0.4);
+        let sh_w = 30.0f32.min(fw * 0.4);
         let ph = (c.time * speed) % 1.0;
         let sx = bar.left() + ph * (fw + sh_w * 2.0) - sh_w;
         let sx0 = sx.max(bar.left());
@@ -1010,8 +1175,8 @@ impl CutieApp {
         if sx1 > sx0 {
             p.rect_filled(
                 Rect::from_min_max(Pos2::new(sx0, bar.top()), Pos2::new(sx1, bar.bottom())),
-                Card::corner(),
-                Color32::from_white_alpha((60.0 * f32::from(c.a8) / 255.0) as u8),
+                r,
+                c.col_a(Color32::WHITE, 0.28),
             );
         }
     }
@@ -1078,7 +1243,10 @@ impl CutieApp {
             Phase::Downloading => (self.stats_line(), dim_c()),
             Phase::Processing => (
                 if self.opts.audio_only {
-                    "Converting to mp3…".to_string()
+                    format!(
+                        "Converting to {}…",
+                        self.opts.audio_format.ext().to_ascii_uppercase()
+                    )
                 } else {
                     "Finishing up…".to_string()
                 },
@@ -1124,6 +1292,7 @@ impl CutieApp {
         labels: &[(&str, bool)],
     ) -> (Option<usize>, f32) {
         let font = FontId::new(11.0, FontFamily::Proportional);
+        let since = c.time - self.phase_at;
         let mut x = RX;
         let mut clicked = None;
         for (i, (label, primary)) in labels.iter().enumerate().rev() {
@@ -1132,10 +1301,19 @@ impl CutieApp {
                     .size()
                     .x
             });
-            let w = (tw + 22.0).max(56.0);
-            let rect = c.area(x - w, FOOT_Y, x, FOOT_Y + BTN_H);
+            let w = (tw + 24.0).max(58.0);
+            // buttons slide up into place one after another
+            let delay = (labels.len() - 1 - i) as f32 * 0.06;
+            let k = if self.settings.animations {
+                ease_out_back(((since - delay) / 0.35).clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
+            let rect = c
+                .area(x - w, FOOT_Y, x, FOOT_Y + BTN_H)
+                .translate(Vec2::new(0.0, 8.0 * (1.0 - k)));
             x -= w + 6.0;
-            if c.closing {
+            if c.closing || k <= 0.0 {
                 continue;
             }
             let resp = ui.interact(rect, ui.id().with(("btn", *label)), Sense::click());
@@ -1143,21 +1321,28 @@ impl CutieApp {
             if hover {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
-            let fill = match (*primary, hover) {
-                (true, false) => lerp_color(track(), accent_b(), 0.45),
-                (true, true) => lerp_color(track(), accent_b(), 0.65),
-                (false, false) => track(),
-                (false, true) => lerp_color(track(), text_c(), 0.12),
+            let h = ctx.animate_bool(resp.id, hover);
+            let fill = if *primary {
+                lerp_color(accent_b(), accent_a(), h * 0.5)
+            } else {
+                lerp_color(track(), lerp_color(track(), text_c(), 0.14), h)
             };
-            p.rect_filled(rect, Card::corner(), c.col(fill));
+            let text_col = if *primary {
+                Color32::WHITE
+            } else {
+                text_c()
+            };
+            let a = k.min(1.0);
+            p.rect_filled(rect, Card::corner(7), c.col_a(fill, a));
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 *label,
                 font.clone(),
-                c.col(text_c()),
+                c.col_a(text_col, a),
             );
             if resp.clicked() {
+                sound::play(Sound::Tap, self.settings.sounds, self.settings.volume);
                 clicked = Some(i);
             }
         }
@@ -1165,7 +1350,7 @@ impl CutieApp {
     }
 }
 
-fn font_id(style: TextStyle) -> FontId {
+pub fn font_id(style: TextStyle) -> FontId {
     if style.bold {
         FontId::new(style.size, FontFamily::Name(BOLD_FONT.into()))
     } else {
@@ -1183,7 +1368,7 @@ fn host_of(url: &str) -> &str {
 /// Run explorer with `arg` passed through untouched. Explorer parses its own
 /// command line, so `Command::arg`'s CRT-style `\"` escaping of an embedded
 /// quoted path (`/select,"C:\a b.mp4"`) would break it.
-fn explorer(arg: String) {
+pub fn explorer(arg: String) {
     let mut cmd = std::process::Command::new("explorer");
     #[cfg(windows)]
     {
@@ -1198,7 +1383,7 @@ fn explorer(arg: String) {
 
 /// Windows: don't flash a console window for helper processes (explorer,
 /// rundll32). Other platforms do not have the flag.
-fn hide_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+pub fn hide_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

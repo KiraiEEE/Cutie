@@ -1,6 +1,6 @@
 [package]
 name = "cutie"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Tiny Windows context-menu downloader with a cute progress popup (yt-dlp wrapper)"
@@ -16,15 +16,20 @@ ureq = { version = "2", features = ["tls"] }
 unicode-bidi = "0.3"
 rustybuzz = "0.20"
 ab_glyph = "0.2"
+rfd = { version = "0.15", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_Media_Audio",
     "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }

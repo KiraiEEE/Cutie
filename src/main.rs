@@ -988,7 +988,7 @@ mod tests {
         icon_gen::write_ico(&mut ico).expect("icon generation");
         assert_eq!(&ico[..4], &[0, 0, 1, 0], "ICO header");
         let count = u16::from_le_bytes([ico[4], ico[5]]);
-        assert_eq!(count, 4, "one directory entry per size");
+        assert_eq!(count, 7, "one directory entry per size");
         assert!(ico.len() > 6 + 16 * count as usize);
     }
 }
