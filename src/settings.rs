@@ -92,6 +92,35 @@ impl AudioFormat {
     }
 }
 
+/// What a plain "Download" fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Pick {
+    #[default]
+    Ask,
+    Video,
+    Audio,
+}
+
+impl Pick {
+    pub const ALL: [Pick; 3] = [Pick::Ask, Pick::Video, Pick::Audio];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pick::Ask => "Always ask",
+            Pick::Video => "Video",
+            Pick::Audio => "Audio only",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Pick::Ask => "ask",
+            Pick::Video => "video",
+            Pick::Audio => "audio",
+        }
+    }
+}
+
 /// What the popup does once the file is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AfterDone {
@@ -123,6 +152,8 @@ impl AfterDone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Video, audio, or ask every time.
+    pub pick: Pick,
     pub skin: String,
     /// Pop-in, morphing text, the done check.
     pub animations: bool,
@@ -151,6 +182,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            pick: Pick::Ask,
             skin: crate::theme::SKINS[0].id.to_string(),
             animations: true,
             blossoms: true,
@@ -216,6 +248,11 @@ impl Settings {
             };
             let (k, v) = (k.trim(), v.trim());
             match k {
+                "download" => {
+                    if let Some(p) = Pick::ALL.into_iter().find(|p| p.key() == v) {
+                        s.pick = p;
+                    }
+                }
                 "skin" if !v.is_empty() => s.skin = v.to_string(),
                 "animations" => s.animations = flag(v),
                 "blossoms" => s.blossoms = flag(v),
@@ -260,6 +297,7 @@ impl Settings {
         let b = |v: bool| if v { "true" } else { "false" };
         format!(
             "# cutie settings — edited by the Settings window\n\
+             download = {}\n\
              skin = {}\n\
              animations = {}\n\
              blossoms = {}\n\
@@ -274,6 +312,7 @@ impl Settings {
              close_after = {}\n\
              after_done = {}\n\
              history = {}\n",
+            self.pick.key(),
             self.skin,
             b(self.animations),
             b(self.blossoms),
@@ -299,6 +338,7 @@ mod tests {
     #[test]
     fn round_trips_every_field() {
         let s = Settings {
+            pick: Pick::Audio,
             skin: "midnight".into(),
             animations: false,
             blossoms: false,

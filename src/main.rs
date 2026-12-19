@@ -5,9 +5,14 @@
 mod app;
 mod dl;
 mod errwin;
+mod fx;
+mod history;
 mod install;
+mod settings;
+mod sound;
 mod text;
 mod theme;
+mod ui;
 mod win;
 
 use std::io::Write;
@@ -16,10 +21,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Vec2};
+use settings::{Pick, Settings};
 use theme::BOLD_FONT;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const POPUP_SIZE: Vec2 = Vec2::new(app::W, app::H);
 const ERR_SIZE: Vec2 = Vec2::new(380.0, 80.0);
 
 #[derive(Debug)]
@@ -30,6 +35,10 @@ enum Mode {
         urls: Vec<String>,
         dir: PathBuf,
         opts: dl::Options,
+        /// `--video` / `--audio`; `None` follows the setting.
+        pick: Option<Pick>,
+        /// `--ask`: show the box to paste a link into.
+        paste: bool,
     },
     /// `--download <url> [dir]`: console progress, exit code 0/1.
     Headless {
@@ -39,8 +48,11 @@ enum Mode {
     },
     /// `--download` without any URL to download.
     HeadlessNoUrl,
+    Settings,
     Install,
     Uninstall,
+    RegisterMenu,
+    UnregisterMenu,
     Help,
     Version,
 }
@@ -109,15 +121,39 @@ fn main() -> eframe::Result {
             eprintln!("--download needs a URL");
             std::process::exit(2);
         }
-        Mode::Popup { urls, dir, opts } => return run_popup(urls, dir, opts),
+        Mode::Popup {
+            urls,
+            dir,
+            opts,
+            pick,
+            paste,
+        } => return run_popup(urls, dir, opts, pick, paste),
+        Mode::Settings => return run_settings(),
+        Mode::RegisterMenu => menu_result(
+            std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| install::register_menu(&exe)),
+        ),
+        Mode::UnregisterMenu => menu_result(install::unregister_menu()),
     }
     Ok(())
+}
+
+/// For the setup and uninstaller: exit code 1 when the registry refused.
+fn menu_result(r: Result<(), String>) {
+    if let Err(e) = r {
+        dl::log_line("install", &e);
+        eprintln!("cutie: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut headless = false;
     let mut opts = dl::Options::default();
+    let mut pick = None;
+    let mut paste = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -126,7 +162,23 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--help" | "-h" => return Ok(Cli::console(Mode::Help)),
             "--version" | "-V" => return Ok(Cli::console(Mode::Version)),
             "--download" | "-d" => headless = true,
-            "--audio" | "-a" => opts.audio_only = true,
+            "--audio" | "-a" => {
+                opts.audio_only = true;
+                pick = Some(Pick::Audio);
+            }
+            "--video" => {
+                opts.audio_only = false;
+                pick = Some(Pick::Video);
+            }
+            "--ask" => paste = true,
+            "--settings" => {
+                return Ok(Cli {
+                    mode: Mode::Settings,
+                    needs_console: false,
+                })
+            }
+            "--register-menu" => return Ok(Cli::console(Mode::RegisterMenu)),
+            "--unregister-menu" => return Ok(Cli::console(Mode::UnregisterMenu)),
             "--yes-playlist" | "-p" => opts.playlist = true,
             "--into" => {
                 let d = it
@@ -152,6 +204,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     let dir_arg = positional.iter().find(|s| !is_url(s)).cloned();
     let dir = dir_arg
         .map(|d| normalize_dir(&d))
+        .or_else(|| Settings::load().download_dir())
         .unwrap_or_else(default_dir);
 
     if headless {
@@ -162,7 +215,13 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     }
 
     Ok(Cli {
-        mode: Mode::Popup { urls, dir, opts },
+        mode: Mode::Popup {
+            urls,
+            dir,
+            opts,
+            pick,
+            paste,
+        },
         needs_console: false,
     })
 }
@@ -176,7 +235,10 @@ fn print_help() {
     println!("  cutie.exe <url> <url2> [dir]   download several links, one after another");
     println!("  cutie.exe --download <url>…    headless: progress on stdout, exit code 0/1");
     println!("  cutie.exe --into <dir>         pick the target folder (also --into=<dir>)");
-    println!("  cutie.exe --audio              save the audio track as mp3");
+    println!("  cutie.exe --video              download the video (skips the question)");
+    println!("  cutie.exe --audio              save only the audio track");
+    println!("  cutie.exe --ask                paste a link into a window");
+    println!("  cutie.exe --settings           choose video / audio / always ask, and more");
     println!("  cutie.exe --yes-playlist       download every entry of a playlist");
     println!(
         "  cutie.exe --install            install the Explorer context menu + start-menu shortcut"
@@ -377,29 +439,50 @@ fn run_one_headless(url: &str, dir: &Path, opts: dl::Options) -> Result<(), Stri
     result
 }
 
-fn run_popup(urls: Vec<String>, dir: PathBuf, opts: dl::Options) -> eframe::Result {
+fn run_popup(
+    urls: Vec<String>,
+    dir: PathBuf,
+    flags: dl::Options,
+    pick: Option<Pick>,
+    paste: bool,
+) -> eframe::Result {
+    let settings = Settings::load();
+    theme::set_skin(&settings.skin);
     let mut urls = if urls.is_empty() {
         clipboard_urls()
     } else {
         urls
     };
+    if paste {
+        return run_ask(ui::AskApp::paste(urls, dir, flags.playlist, settings));
+    }
     if urls.is_empty() {
         return run_error_window("Copy a video link first, then try again");
     }
+    let pick = pick.unwrap_or(settings.pick);
+    if pick == Pick::Ask {
+        return run_ask(ui::AskApp::choose(urls, dir, flags.playlist, settings));
+    }
+    let mut opts = dl::Options::from_settings(&settings);
+    opts.playlist = flags.playlist;
+    opts.audio_only = pick == Pick::Audio;
 
     let first = urls.remove(0);
     let (tx, rx) = mpsc::channel();
     let handle = dl::spawn(first.clone(), dir.clone(), opts, tx);
-    let pos = cursor_window_pos(POPUP_SIZE.x, POPUP_SIZE.y);
+    let size = app::window_size();
+    let pos = cursor_window_pos(size.x, size.y);
 
     let t_window = std::time::Instant::now();
     eframe::run_native(
         "cutie",
-        popup_options(POPUP_SIZE, pos),
+        popup_options(size, pos),
         Box::new(move |cc| {
             let window_ms = t_window.elapsed().as_millis();
             let t_fonts = std::time::Instant::now();
             setup_fonts(&cc.egui_ctx);
+            theme::apply_visuals(&cc.egui_ctx);
+            win::round_corners(theme::border());
             let mut pipe = text::TextPipeline::new();
             pipe.init_textures(&cc.egui_ctx);
             dl::log_line(
@@ -410,19 +493,76 @@ fn run_popup(urls: Vec<String>, dir: PathBuf, opts: dl::Options) -> eframe::Resu
                 ),
             );
             Ok(Box::new(app::CutieApp::new(
-                rx, handle, dir, opts, first, urls, pos, pipe,
+                rx, handle, dir, opts, settings, first, urls, pos, pipe,
             )))
         }),
     )
 }
 
+/// A normal (focused, titled) window near the cursor.
+fn dialog_options(size: Vec2) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_icon(egui::IconData {
+                rgba: icon_gen::render_rgba(64),
+                width: 64,
+                height: 64,
+            })
+            .with_inner_size(size)
+            .with_position(cursor_window_pos(size.x, size.y)),
+        ..Default::default()
+    }
+}
+
+fn run_ask(app: ui::AskApp) -> eframe::Result {
+    let size = app.size();
+    eframe::run_native(
+        "cutie",
+        dialog_options(size).with_on_top(),
+        Box::new(move |cc| {
+            setup_fonts(&cc.egui_ctx);
+            theme::apply_visuals(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn run_settings() -> eframe::Result {
+    let settings = Settings::load();
+    theme::set_skin(&settings.skin);
+    eframe::run_native(
+        "cutie settings",
+        dialog_options(ui::SETTINGS_SIZE),
+        Box::new(move |cc| {
+            setup_fonts(&cc.egui_ctx);
+            theme::apply_visuals(&cc.egui_ctx);
+            Ok(Box::new(ui::SettingsApp::new(settings)))
+        }),
+    )
+}
+
+trait OnTop {
+    fn with_on_top(self) -> Self;
+}
+
+impl OnTop for eframe::NativeOptions {
+    fn with_on_top(mut self) -> Self {
+        self.viewport = self.viewport.with_always_on_top();
+        self
+    }
+}
+
 fn run_error_window(msg: &str) -> eframe::Result {
+    theme::set_skin(&Settings::load().skin);
     let pos = cursor_window_pos(ERR_SIZE.x, ERR_SIZE.y);
     eframe::run_native(
         "cutie",
         popup_options(ERR_SIZE, pos),
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
+            win::round_corners(theme::border());
             let mut pipe = text::TextPipeline::new();
             pipe.init_textures(&cc.egui_ctx);
             Ok(Box::new(errwin::ErrApp::new(msg.to_string(), pipe)))
@@ -791,7 +931,6 @@ fn attach_console() {}
 
 // the icon generator is shared with build.rs; pull it into tests too.
 // `write_ico_file` is only used by build.rs, hence the allow.
-#[cfg(test)]
 #[path = "../shared/icon_gen.rs"]
 #[allow(dead_code)]
 mod icon_gen;

@@ -130,3 +130,47 @@ impl DragState {
         None
     }
 }
+
+/// Ask Windows 11 to round our window and draw its border in `border`.
+/// Windows 10 has neither attribute and just keeps square corners.
+#[cfg(windows)]
+pub fn round_corners(border: eframe::egui::Color32) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+
+    // the window is not visible yet, so set every top-level window we own
+    unsafe extern "system" fn apply(hwnd: HWND, color: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            let round = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&round as *const i32).cast(),
+                4,
+            );
+            let color = color as u32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&color as *const u32).cast(),
+                4,
+            );
+        }
+        1
+    }
+
+    // COLORREF is 0x00BBGGRR
+    let color =
+        u32::from(border.r()) | u32::from(border.g()) << 8 | u32::from(border.b()) << 16;
+    unsafe {
+        EnumWindows(Some(apply), color as LPARAM);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn round_corners(_border: eframe::egui::Color32) {}

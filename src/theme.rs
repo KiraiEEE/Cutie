@@ -12,8 +12,10 @@ pub const BOLD_FONT: &str = "cutie_bold";
 pub const POP_DUR: f32 = 0.42;
 pub const OUT_DUR: f32 = 0.22;
 
-/// Window inset around the card: room for the shadow and the pop overshoot.
-pub const MARGIN: Vec2 = Vec2::new(16.0, 16.0);
+/// Window inset around the card. Zero: the window *is* the card. Transparent
+/// windows come out black on some GPUs, so Windows rounds the corners instead
+/// (see `win::round_corners`).
+pub const MARGIN: Vec2 = Vec2::ZERO;
 
 /// What floats around when a download finishes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -417,11 +419,6 @@ mod tests {
         assert!(a0 < 0.01 && a1 == 1.0);
         assert!(s0 < s1 && (s1 - 1.0).abs() < 1e-4);
         assert!(l0 > 0.0 && l1.abs() < 1e-4);
-        // the overshoot stays inside the window margin
-        let peak = (0..=100)
-            .map(|i| pop_in(i as f32 / 100.0).1)
-            .fold(0.0f32, f32::max);
-        assert!((peak - 1.0) * 420.0 < MARGIN.x * 2.0, "peak scale {peak}");
         assert!(pop_out(1.0).0 <= 0.0);
     }
 

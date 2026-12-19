@@ -60,7 +60,9 @@ cutie.exe <url> [dir]              download <url> (popup)
 cutie.exe <url> <url2> [dir]       download several links, one after another
 cutie.exe --download <url>… [dir]  headless: progress to stdout, exit code 0/1
 cutie.exe --into <dir>             pick the target folder (also --into=<dir>)
-cutie.exe --audio                  save the audio track as mp3
+cutie.exe --video / --audio        skip the question: video, or audio only
+cutie.exe --ask                    paste a link into a window
+cutie.exe --settings               video / audio / always ask, quality, skin, …
 cutie.exe --yes-playlist           download every entry of a playlist
 cutie.exe --install / --uninstall  manage the Explorer context menu
 cutie.exe --help / --version
@@ -73,6 +75,12 @@ cutie.exe --download "https://www.youtube.com/watch?v=jNQXAC9IVRw" --into D:\vid
 ```
 
 Exit codes: `0` success · `1` the download failed · `2` bad usage · `130` interrupted (Ctrl+C).
+
+## Video or audio
+
+By default cutie asks **Video** or **Audio only** before each download. Change it in
+**Settings** (right-click menu, or the Start Menu) to *Video* or *Audio only* to skip the
+question. The menu's **Video** and **Audio only** entries never ask.
 
 ## Notes
 
@@ -108,7 +116,7 @@ Release artifacts (setup + portable zip, into `dist\`) need
 [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```
-powershell -File installeruild.ps1
+powershell -File installer\build.ps1
 ```
 
 Rust 1.80+, targets Windows only (`windows-sys` for the native bits). The app icon is

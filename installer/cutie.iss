@@ -8,6 +8,7 @@
 ;   - installs cutie.exe into %LOCALAPPDATA%\cutie (the same folder
 ;     `cutie.exe --install` uses, so an older manual install is upgraded)
 ;   - registers "Download with Cutie" in the Explorer context menu
+;     (by running `cutie.exe --register-menu`)
 ;   - adds a Start-Menu shortcut and an entry in Settings > Apps
 ;   - installs whatever is missing of yt-dlp, ffmpeg and a JavaScript runtime
 ;     (Deno) through winget, or downloads yt-dlp.exe directly without winget
@@ -33,14 +34,16 @@ AppSupportURL=https://github.com/KiraiEEE/Cutie/issues
 DefaultDirName={localappdata}\cutie
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-DisableWelcomePage=no
+DisableWelcomePage=yes
+DisableReadyPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
 OutputBaseFilename=cutie-{#AppVersion}-setup
 SetupIconFile={#SrcDir}\cutie.ico
 UninstallDisplayIcon={app}\cutie.exe
 UninstallDisplayName=cutie
-Compression=lzma2/max
+Compression=lzma2/ultra64
+LZMAUseSeparateProcess=yes
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -57,32 +60,10 @@ Source: "{#SrcDir}\cutie.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; only present when there is no winget and the direct download worked
 Source: "{tmp}\yt-dlp.exe"; DestDir: "{app}"; Flags: external ignoreversion skipifsourcedoesntexist; Tasks: deps
 
-[Registry]
-; folder background (also Desktop and drive roots) → the folder is %V
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cutie"; ValueType: string; ValueName: ""; ValueData: "{#MenuText}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cutie"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{#MenuText}"
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cutie"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\cutie.ico"""
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cutie\command"; ValueType: string; ValueName: ""; ValueData: """{app}\cutie.exe"" ""%V"""
-
-Root: HKCU; Subkey: "Software\Classes\Desktop\Background\shell\cutie"; ValueType: string; ValueName: ""; ValueData: "{#MenuText}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Desktop\Background\shell\cutie"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{#MenuText}"
-Root: HKCU; Subkey: "Software\Classes\Desktop\Background\shell\cutie"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\cutie.ico"""
-Root: HKCU; Subkey: "Software\Classes\Desktop\Background\shell\cutie\command"; ValueType: string; ValueName: ""; ValueData: """{app}\cutie.exe"" ""%V"""
-
-Root: HKCU; Subkey: "Software\Classes\Drive\Background\shell\cutie"; ValueType: string; ValueName: ""; ValueData: "{#MenuText}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Drive\Background\shell\cutie"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{#MenuText}"
-Root: HKCU; Subkey: "Software\Classes\Drive\Background\shell\cutie"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\cutie.ico"""
-Root: HKCU; Subkey: "Software\Classes\Drive\Background\shell\cutie\command"; ValueType: string; ValueName: ""; ValueData: """{app}\cutie.exe"" ""%V"""
-
-; right-click on a folder itself → the folder is %1
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\cutie"; ValueType: string; ValueName: ""; ValueData: "{#MenuText}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\cutie"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{#MenuText}"
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\cutie"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\cutie.ico"""
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\cutie\command"; ValueType: string; ValueName: ""; ValueData: """{app}\cutie.exe"" ""%1"""
-
 [Icons]
 ; same path `cutie.exe --install` uses, so an old shortcut is replaced
 Name: "{autoprograms}\cutie\cutie"; Filename: "{app}\cutie.exe"; IconFilename: "{app}\cutie.ico"; Comment: "Download the video link on the clipboard"
+Name: "{autoprograms}\cutie\cutie settings"; Filename: "{app}\cutie.exe"; Parameters: "--settings"; IconFilename: "{app}\cutie.ico"
 
 [UninstallDelete]
 ; folders an older `cutie.exe --install` created — Inno only removes the ones
@@ -90,11 +71,17 @@ Name: "{autoprograms}\cutie\cutie"; Filename: "{app}\cutie.exe"; IconFilename: "
 Type: dirifempty; Name: "{autoprograms}\cutie"
 Type: dirifempty; Name: "{app}"
 
+[UninstallRun]
+Filename: "{app}\cutie.exe"; Parameters: "--unregister-menu"; Flags: runhidden waituntilterminated; RunOnceId: "menu"
+
 [Run]
+; the app writes its own context menu, so there is one definition of it
+Filename: "{app}\cutie.exe"; Parameters: "--register-menu"; StatusMsg: "Adding the right-click menu..."; Flags: runhidden waituntilterminated
 ; yt-dlp's winget package pulls in ffmpeg and Deno as dependencies
 Filename: "{code:WingetPath}"; Parameters: "install --exact --id yt-dlp.yt-dlp {#SilentArgs}"; StatusMsg: "Installing yt-dlp, ffmpeg and Deno with winget (this can take a minute)..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedYtdlp
 Filename: "{code:WingetPath}"; Parameters: "install --exact --id yt-dlp.FFmpeg {#SilentArgs}"; StatusMsg: "Installing ffmpeg with winget..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedFfmpegOnly
 Filename: "{code:WingetPath}"; Parameters: "install --exact --id DenoLand.Deno {#SilentArgs}"; StatusMsg: "Installing Deno with winget..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedJsOnly
+Filename: "{app}\cutie.exe"; Parameters: "--settings"; Description: "Open cutie settings"; Flags: postinstall nowait skipifsilent unchecked
 
 [Code]
 var
@@ -214,10 +201,10 @@ end;
 
 { Without winget, fetch the standalone yt-dlp.exe into the app folder —
   cutie looks next to itself first. }
-function NextButtonClick(CurPageID: Integer): Boolean;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := True;
-  if (CurPageID <> wpReady) or UseWinget() or (not NeedYtdlpFlag)
+  Result := '';
+  if UseWinget() or (not NeedYtdlpFlag)
     or (not WizardIsTaskSelected('deps')) then
     Exit;
   DownloadPage.Clear;
@@ -244,7 +231,7 @@ begin
   if CurPageID <> wpFinished then
     Exit;
   Msg := 'cutie is installed.' + #13#10#13#10 +
-    'Copy a video link, then right-click inside any folder and choose "{#MenuText}".' + #13#10 +
+    'Copy a video link, then right-click inside any folder > {#MenuText} > Download.' + #13#10 +
     '(On Windows 11 it is under "Show more options".)';
   Still := '';
   if not HasTool('yt-dlp.exe') then

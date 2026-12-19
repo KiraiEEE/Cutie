@@ -8,8 +8,7 @@ use crate::text::{self, TextPipeline, TextStyle};
 
 const MSG_STYLE: TextStyle = TextStyle::new(13.0, false);
 use crate::theme::{
-    alpha8, alpha_c, bg, border, gradient_bar, pop_in, pop_out, text_c, to_clear_color, OUT_DUR,
-    POP_DUR,
+    alpha8, alpha_c, bg, border, gradient_bar, pop_in, pop_out, text_c, OUT_DUR, POP_DUR,
 };
 
 const W: f32 = 380.0;
@@ -37,20 +36,20 @@ impl ErrApp {
 
 impl eframe::App for ErrApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        to_clear_color(bg())
+        bg().to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let elapsed = self.born.elapsed().as_secs_f32();
 
-        let mut alpha = pop_in(elapsed / POP_DUR);
+        let mut alpha = pop_in(elapsed / POP_DUR).0;
         if let Some(ca) = self.closing_at {
             let q = ca.elapsed().as_secs_f32() / OUT_DUR;
             if q >= 1.0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            alpha *= pop_out(q);
+            alpha *= pop_out(q).0;
         } else if elapsed > AUTO_CLOSE
             || ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.any_click())
         {

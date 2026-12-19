@@ -25,7 +25,8 @@ use crate::win;
 /// Card size; the window adds [`MARGIN`] around it for the shadow.
 pub const W: f32 = 420.0;
 pub const H: f32 = 104.0;
-const RADIUS: u8 = 14;
+/// Matches the corner radius Windows gives the window.
+const RADIUS: u8 = 8;
 const PAD: f32 = 14.0;
 const THUMB_W: f32 = 112.0;
 const THUMB_H: f32 = 63.0;
@@ -667,8 +668,8 @@ impl CutieApp {
 
 impl eframe::App for CutieApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // transparent: the rounded card and its shadow float on the desktop
-        [0.0, 0.0, 0.0, 0.0]
+        // the card colour, so nothing shows around the card while it animates
+        theme::bg().to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

@@ -2,8 +2,8 @@
 //! HKCU (no admin) and lives in %LOCALAPPDATA%\cutie so it can be removed
 //! cleanly.
 //!
-//! The menu is a cascade — *Download with Cutie ▸ Video / Audio only /
-//! Whole playlist / Paste a link…* — written straight into the registry, so
+//! The menu is a cascade — *Download with Cutie ▸ Download / Video / Audio only /
+//! Whole playlist / Paste a link… / Settings…* — written straight into the registry, so
 //! the setup and `--install` share one definition and no PowerShell is
 //! needed for it.
 
@@ -30,29 +30,42 @@ struct Item {
     separator_before: bool,
 }
 
-const ITEMS: [Item; 4] = [
+const ITEMS: [Item; 6] = [
+    // follows the "Download" setting: ask, video or audio
     Item {
-        key: "1video",
-        label: "Video",
+        key: "1download",
+        label: "Download",
         args: "",
         separator_before: false,
     },
     Item {
-        key: "2audio",
-        label: "Audio only (mp3)",
+        key: "2video",
+        label: "Video",
+        args: "--video ",
+        separator_before: true,
+    },
+    Item {
+        key: "3audio",
+        label: "Audio only",
         args: "--audio ",
         separator_before: false,
     },
     Item {
-        key: "3playlist",
+        key: "4playlist",
         label: "Whole playlist",
         args: "--yes-playlist ",
         separator_before: false,
     },
     Item {
-        key: "4paste",
+        key: "5paste",
         label: "Paste a link…",
         args: "--ask ",
+        separator_before: false,
+    },
+    Item {
+        key: "6settings",
+        label: "Settings…",
+        args: "--settings ",
         separator_before: true,
     },
 ];
