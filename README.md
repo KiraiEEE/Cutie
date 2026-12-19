@@ -34,7 +34,7 @@ folder. Also works as a plain CLI.
 - installs cutie into `%LOCALAPPDATA%\cutie`
 - adds **Download with Cutie** to the Explorer context menu, plus a Start-Menu shortcut
 - installs whatever is missing of yt-dlp, ffmpeg and Deno (yt-dlp's JavaScript runtime
-  for YouTube) through winget — or downloads `yt-dlp.exe` directly when winget is missing
+  for YouTube) through winget, and downloads anything still missing directly
 - shows up in *Settings → Apps*, where uninstalling removes all of it
 
 **Portable:** unzip `cutie-<version>-portable.zip` and register the menu yourself:

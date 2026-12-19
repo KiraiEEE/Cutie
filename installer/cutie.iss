@@ -11,7 +11,10 @@
 ;     (by running `cutie.exe --register-menu`)
 ;   - adds a Start-Menu shortcut and an entry in Settings > Apps
 ;   - installs whatever is missing of yt-dlp, ffmpeg and a JavaScript runtime
-;     (Deno) through winget, or downloads yt-dlp.exe directly without winget
+;     (Deno): through winget first, then by direct download into the app folder
+;     for anything still missing (no winget, or winget failed)
+;
+; `setup.exe /directdeps=1` skips winget and downloads all three (for testing).
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -57,9 +60,6 @@ Name: deps; Description: "Install what cutie needs: {code:MissingList}"; Check: 
 [Files]
 Source: "{#SrcDir}\cutie.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcDir}\cutie.ico"; DestDir: "{app}"; Flags: ignoreversion
-; only present when there is no winget and the direct download worked
-Source: "{tmp}\yt-dlp.exe"; DestDir: "{app}"; Flags: external ignoreversion skipifsourcedoesntexist; Tasks: deps
-
 [Icons]
 ; same path `cutie.exe --install` uses, so an old shortcut is replaced
 Name: "{autoprograms}\cutie\cutie"; Filename: "{app}\cutie.exe"; IconFilename: "{app}\cutie.ico"; Comment: "Download the video link on the clipboard"
@@ -68,6 +68,14 @@ Name: "{autoprograms}\cutie\cutie settings"; Filename: "{app}\cutie.exe"; Parame
 [UninstallDelete]
 ; folders an older `cutie.exe --install` created — Inno only removes the ones
 ; it made itself
+Type: files; Name: "{app}\yt-dlp.exe"
+Type: files; Name: "{app}\ffmpeg.exe"
+Type: files; Name: "{app}\ffprobe.exe"
+Type: files; Name: "{app}\deno.exe"
+; the shared ffmpeg build comes with its libraries
+Type: files; Name: "{app}\av*-*.dll"
+Type: files; Name: "{app}\sw*-*.dll"
+Type: files; Name: "{app}\postproc-*.dll"
 Type: dirifempty; Name: "{autoprograms}\cutie"
 Type: dirifempty; Name: "{app}"
 
@@ -77,10 +85,6 @@ Filename: "{app}\cutie.exe"; Parameters: "--unregister-menu"; Flags: runhidden w
 [Run]
 ; the app writes its own context menu, so there is one definition of it
 Filename: "{app}\cutie.exe"; Parameters: "--register-menu"; StatusMsg: "Adding the right-click menu..."; Flags: runhidden waituntilterminated
-; yt-dlp's winget package pulls in ffmpeg and Deno as dependencies
-Filename: "{code:WingetPath}"; Parameters: "install --exact --id yt-dlp.yt-dlp {#SilentArgs}"; StatusMsg: "Installing yt-dlp, ffmpeg and Deno with winget (this can take a minute)..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedYtdlp
-Filename: "{code:WingetPath}"; Parameters: "install --exact --id yt-dlp.FFmpeg {#SilentArgs}"; StatusMsg: "Installing ffmpeg with winget..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedFfmpegOnly
-Filename: "{code:WingetPath}"; Parameters: "install --exact --id DenoLand.Deno {#SilentArgs}"; StatusMsg: "Installing Deno with winget..."; Flags: runhidden waituntilterminated; Tasks: deps; Check: UseWinget and NeedJsOnly
 Filename: "{app}\cutie.exe"; Parameters: "--settings"; Description: "Open cutie settings"; Flags: postinstall nowait skipifsilent unchecked
 
 [Code]
@@ -151,25 +155,15 @@ begin
   Result := FileExists(WingetPath(''));
 end;
 
-function NeedYtdlp(): Boolean;
+{ /directdeps=1 }
+function Direct(): Boolean;
 begin
-  Result := NeedYtdlpFlag;
-end;
-
-{ yt-dlp is there already, only ffmpeg is missing }
-function NeedFfmpegOnly(): Boolean;
-begin
-  Result := NeedFfmpegFlag and not NeedYtdlpFlag;
-end;
-
-function NeedJsOnly(): Boolean;
-begin
-  Result := NeedJsFlag and not NeedYtdlpFlag;
+  Result := ExpandConstant('{param:directdeps|0}') = '1';
 end;
 
 function AnythingMissing(): Boolean;
 begin
-  Result := NeedYtdlpFlag or NeedFfmpegFlag or NeedJsFlag;
+  Result := Direct() or NeedYtdlpFlag or NeedFfmpegFlag or NeedJsFlag;
 end;
 
 function MissingList(Param: String): String;
@@ -182,10 +176,6 @@ begin
   if NeedJsFlag then
     Result := Result + ', Deno';
   Delete(Result, 1, 2);
-  if UseWinget() then
-    Result := Result + ' (via winget)'
-  else if NeedYtdlpFlag then
-    Result := 'yt-dlp (direct download)';
 end;
 
 procedure InitializeWizard();
@@ -196,32 +186,81 @@ begin
     it finds it, yt-dlp picks up deno by itself }
   NeedJsFlag := not (HasTool('deno.exe') or HasTool('node.exe'));
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing),
-    'Downloading yt-dlp...', nil);
+    'Downloading what cutie needs...', nil);
 end;
 
-{ Without winget, fetch the standalone yt-dlp.exe into the app folder —
-  cutie looks next to itself first. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function Fetch(const Url, Name: String): Boolean;
 begin
-  Result := '';
-  if UseWinget() or (not NeedYtdlpFlag)
-    or (not WizardIsTaskSelected('deps')) then
-    Exit;
+  Result := False;
   DownloadPage.Clear;
-  DownloadPage.Add('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe', 'yt-dlp.exe', '');
+  DownloadPage.Add(Url, Name, '');
   DownloadPage.Show;
   try
     try
       DownloadPage.Download;
+      Result := True;
     except
-      if not DownloadPage.AbortedByUser then
-        SuppressibleMsgBox('Could not download yt-dlp:' + #13#10 + GetExceptionMessage + #13#10#13#10 +
-          'cutie is installed anyway. Get yt-dlp from https://github.com/yt-dlp/yt-dlp and put yt-dlp.exe next to cutie.exe.',
-          mbError, MB_OK, IDOK);
+      Log('download of ' + Name + ' failed: ' + GetExceptionMessage);
     end;
   finally
     DownloadPage.Hide;
   end;
+end;
+
+procedure Winget(const Id, What: String);
+var
+  Code: Integer;
+begin
+  WizardForm.StatusLabel.Caption := 'Installing ' + What + ' with winget (this can take a minute)...';
+  if not Exec(WingetPath(''), 'install --exact --id ' + Id + ' {#SilentArgs}', '', SW_HIDE, ewWaitUntilTerminated, Code)
+    or (Code <> 0) then
+    Log('winget ' + Id + ' failed, code ' + IntToStr(Code));
+end;
+
+{ tar.exe is part of Windows 10 and later }
+procedure Unzip(const Name, Args: String);
+var
+  Code: Integer;
+begin
+  WizardForm.StatusLabel.Caption := 'Unpacking ' + Name + '...';
+  if not Exec(ExpandConstant('{sys}\tar.exe'),
+    '-xf "' + ExpandConstant('{tmp}\') + Name + '" -C "' + ExpandConstant('{app}') + '" ' + Args,
+    '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Log('unpacking ' + Name + ' failed, code ' + IntToStr(Code));
+end;
+
+procedure InstallDeps();
+begin
+  if UseWinget() and not Direct() then
+  begin
+    { yt-dlp's winget package pulls in ffmpeg and Deno as dependencies }
+    if NeedYtdlpFlag then
+      Winget('yt-dlp.yt-dlp', 'yt-dlp, ffmpeg and Deno')
+    else
+    begin
+      if NeedFfmpegFlag then
+        Winget('yt-dlp.FFmpeg', 'ffmpeg');
+      if NeedJsFlag then
+        Winget('DenoLand.Deno', 'Deno');
+    end;
+  end;
+
+  { whatever is still missing goes next to cutie.exe, where it looks first }
+  if Direct() or not HasTool('yt-dlp.exe') then
+    if Fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe', 'yt-dlp.exe') then
+      CopyFile(ExpandConstant('{tmp}\yt-dlp.exe'), ExpandConstant('{app}\yt-dlp.exe'), False);
+  if Direct() or not HasTool('ffmpeg.exe') then
+    if Fetch('https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip', 'ffmpeg.zip') then
+      Unzip('ffmpeg.zip', '--strip-components=2 --exclude "*/ffplay.exe" "*/bin/*"');
+  if Direct() or not (HasTool('deno.exe') or HasTool('node.exe')) then
+    if Fetch('https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip', 'deno.zip') then
+      Unzip('deno.zip', '');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('deps') then
+    InstallDeps();
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -238,11 +277,12 @@ begin
     Still := Still + ', yt-dlp';
   if not HasTool('ffmpeg.exe') then
     Still := Still + ', ffmpeg';
+  if not (HasTool('deno.exe') or HasTool('node.exe')) then
+    Still := Still + ', Deno';
   if Still <> '' then
   begin
     Delete(Still, 1, 2);
-    Msg := Msg + #13#10#13#10 + 'Still missing: ' + Still + '. Install with:' + #13#10 +
-      'winget install yt-dlp.yt-dlp';
+    Msg := Msg + #13#10#13#10 + 'Still missing: ' + Still + '. Check the internet connection and run this setup again.';
   end;
   WizardForm.FinishedLabel.Caption := Msg;
 end;
